@@ -58,7 +58,9 @@ jobs:
       - name: Wait for the emulator
         run: |
           for i in $(seq 1 60); do
-            if curl -ksf https://localhost:8081/_explorer/emulator.pem > /dev/null; then echo "emulator ready"; exit 0; fi
+            if curl -ksf https://localhost:8081/_explorer/emulator.pem > /dev/null; then
+              echo "emulator answering; letting partitions settle on the 2-CPU runner"; sleep 30; exit 0
+            fi
             sleep 5
           done
           echo "emulator did not start" >&2; exit 1

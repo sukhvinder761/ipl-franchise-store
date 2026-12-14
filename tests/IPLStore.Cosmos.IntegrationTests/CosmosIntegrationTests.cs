@@ -36,6 +36,10 @@ public sealed class CosmosFixture : IAsyncLifetime
         CreateIfNotExists = true,
         SeedSampleData = true,
         AllowInsecureEmulatorCertificate = true,
+        // The emulator on a 2-CPU CI runner can take >10 s per request; the production default is 5 s.
+        RequestTimeoutSeconds = 30,
+        MaxRetryAttemptsOnThrottle = 9,
+        MaxRetryWaitSeconds = 30,
     };
     public CosmosContainers Containers { get; private set; } = null!;
     public StoreContext Store { get; } = new(StoreId);
@@ -62,8 +66,26 @@ public sealed class CosmosFixture : IAsyncLifetime
     public CheckoutService CheckoutService() => new(Catalog, Carts, Orders, Store, TimeProvider.System, NullLogger<CheckoutService>.Instance);
     public CatalogService CatalogService() => new(Catalog, TimeProvider.System, NullLogger<CatalogService>.Instance);
 
-    public async Task AddProduct(string id, int stock, decimal price = 100m) =>
-        await Containers.Catalog.CreateItemAsync(new Product { Id = id, StoreId = StoreId, Name = id, Franchise = "MI", Price = price, StockQuantity = stock }, new PartitionKey(StoreId));
+    /// <summary>
+    /// Test setup only. Upsert is idempotent, so a write that timed out (408) or hit a busy emulator (503)
+    /// can safely be repeated. The SDK does not retry timed-out writes itself.
+    /// </summary>
+    public async Task AddProduct(string id, int stock, decimal price = 100m)
+    {
+        var product = new Product { Id = id, StoreId = StoreId, Name = id, Franchise = "MI", Price = price, StockQuantity = stock };
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await Containers.Catalog.UpsertItemAsync(product, new PartitionKey(StoreId));
+                return;
+            }
+            catch (CosmosException ex) when (attempt < 5 && ex.StatusCode is System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.ServiceUnavailable)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2 * attempt));
+            }
+        }
+    }
 }
 
 public sealed class CosmosIntegrationTests(CosmosFixture fx) : IClassFixture<CosmosFixture>
