@@ -1,0 +1,11 @@
+# Fast mode: same app without the Cosmos DB emulator (in-memory store with the same ETag and atomic-batch rules).
+# Useful on low-memory machines or for a quick UI demo. Data is lost when the API stops.
+#   docker compose -f docker-compose.yml -f docker-compose.inmemory.yml up --build
+services:
+  cosmos-emulator:
+    profiles: ["cosmos"]   # not started unless the "cosmos" profile is requested
+
+  api:
+    environment:
+      Storage__Provider: InMemory
+    depends_on: !reset {}

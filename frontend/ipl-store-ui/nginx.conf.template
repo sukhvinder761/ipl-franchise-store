@@ -1,0 +1,41 @@
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    server_tokens off;
+
+    # Note: nginx drops server-level add_header in any location that sets its own add_header,
+    # so the security headers live in one include used by every location.
+
+    # Same-origin API: no CORS, and the API itself needs no public ingress.
+    location /api/ {
+        include /etc/nginx/security-headers.conf;
+        # The API sets these too; hide its copies so each header appears once.
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 20s;
+    }
+
+    # Hashed assets are immutable; index.html must always be revalidated so deploys take effect.
+    location /assets/ {
+        include /etc/nginx/security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    # Client-side routes (/cart, /orders, ...) fall back to the SPA shell.
+    location / {
+        include /etc/nginx/security-headers.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+
+    location = /healthz { access_log off; return 200 "ok"; }
+}

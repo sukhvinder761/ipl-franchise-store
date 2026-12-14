@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: dotnet restore IPLStore.sln
+      - run: dotnet build IPLStore.sln -c Release --no-restore -warnaserror
+      - name: Unit and API tests
+        run: >
+          dotnet test IPLStore.sln -c Release --no-build
+          --logger "trx" --collect:"XPlat Code Coverage" --results-directory TestResults
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-test-results
+          path: TestResults
+
+  cosmos-integration:
+    # Real Cosmos DB semantics (transactional batch, If-Match, continuation tokens) against the emulator.
+    # Classic image on purpose: the vNext image does not enforce If-Match inside batches.
+    runs-on: ubuntu-latest
+    services:
+      cosmos:
+        image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest
+        ports:
+          - 8081:8081
+          - 10250-10255:10250-10255
+        env:
+          AZURE_COSMOS_EMULATOR_PARTITION_COUNT: "4"
+          AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE: "false"
+          AZURE_COSMOS_EMULATOR_IP_ADDRESS_OVERRIDE: "127.0.0.1"
+    env:
+      IPLSTORE_COSMOS_ENDPOINT: https://localhost:8081
+      # The emulator's fixed, publicly documented key. It only works against a local emulator.
+      IPLSTORE_COSMOS_KEY: C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Wait for the emulator
+        run: |
+          for i in $(seq 1 60); do
+            if curl -ksf https://localhost:8081/_explorer/emulator.pem > /dev/null; then echo "emulator ready"; exit 0; fi
+            sleep 5
+          done
+          echo "emulator did not start" >&2; exit 1
+      - run: dotnet test tests/IPLStore.Cosmos.IntegrationTests -c Release --logger "console;verbosity=normal"
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend/ipl-store-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/ipl-store-ui/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  images:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build API image
+        run: docker build -f src/IPLStore.Api/Dockerfile -t ipl-store-api:${{ github.sha }} .
+      - name: Build web image
+        run: docker build -t ipl-store-web:${{ github.sha }} frontend/ipl-store-ui

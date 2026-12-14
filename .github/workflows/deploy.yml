@@ -1,0 +1,62 @@
+name: deploy
+
+# Manual deployment to an environment. Uses OIDC federated credentials, so no Azure secret is stored in GitHub.
+# Required GitHub environment variables: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID,
+# AZURE_RESOURCE_GROUP, ENTRA_AUTHORITY, ENTRA_AUDIENCE.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Provision shared infrastructure (registry, Cosmos DB, identity, monitoring)
+        id: infra
+        run: |
+          out=$(az deployment group create -g "$RG" -f infra/main.bicep \
+            -p environmentName=${{ inputs.environment }} deployApps=false \
+               entraAuthority="${{ vars.ENTRA_AUTHORITY }}" entraAudience="${{ vars.ENTRA_AUDIENCE }}" \
+            --query properties.outputs -o json)
+          echo "acr=$(echo "$out" | jq -r .acrName.value)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push images in ACR
+        run: |
+          az acr build -r "${{ steps.infra.outputs.acr }}" -t ipl-store-api:$TAG -f src/IPLStore.Api/Dockerfile .
+          az acr build -r "${{ steps.infra.outputs.acr }}" -t ipl-store-web:$TAG frontend/ipl-store-ui
+
+      - name: Deploy container apps
+        run: |
+          az deployment group create -g "$RG" -f infra/main.bicep \
+            -p environmentName=${{ inputs.environment }} deployApps=true imageTag=$TAG \
+               entraAuthority="${{ vars.ENTRA_AUTHORITY }}" entraAudience="${{ vars.ENTRA_AUDIENCE }}"
+
+      - name: Smoke test
+        run: |
+          url=$(az containerapp show -g "$RG" -n "ipl-web-${{ inputs.environment }}" --query properties.configuration.ingress.fqdn -o tsv)
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://$url/api/v1/products?pageSize=1") && [ "$code" = "200" ] && echo "ok" && exit 0
+            sleep 10
+          done
+          echo "smoke test failed" >&2; exit 1

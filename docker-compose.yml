@@ -1,0 +1,68 @@
+﻿# One command: `docker compose up --build`, then open http://localhost:8080
+# Runs the whole system on the Azure Cosmos DB emulator: emulator -> API -> nginx web tier.
+# First start takes 1-3 minutes (the emulator starts its partitions) and needs about 3 GB of RAM.
+# Fast mode without the emulator: docker compose -f docker-compose.yml -f docker-compose.inmemory.yml up --build
+name: ipl-store
+
+services:
+  cosmos-emulator:
+    # Classic Linux emulator on purpose: the vNext image does not enforce If-Match inside
+    # transactional batches (azure-cosmos-db-emulator-docker#319), and checkout correctness depends on it.
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest
+    # The Linux emulator cannot restart inside the same container (it crashes on its previous state; tested),
+    # so no restart policy here. If it stops: docker compose down -v; docker compose up -d (fresh start, tested).
+    environment:
+      # Each container uses one partition: 3 for the app + 3 for an integration-test run + headroom.
+      AZURE_COSMOS_EMULATOR_PARTITION_COUNT: "8"
+      # Persistence off: data lives as long as the emulator container. Clean start: docker compose down -v
+      AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE: "false"
+    ports:
+      - "8081:8081" # Data Explorer: https://localhost:8081/_explorer/index.html
+    healthcheck:
+      # The certificate endpoint answers only after all partitions have started.
+      test: ["CMD-SHELL", "curl -ksf https://localhost:8081/_explorer/emulator.pem > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  api:
+    build:
+      context: .
+      dockerfile: src/IPLStore.Api/Dockerfile
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development   # demo header auth + emulator certificate; never set in Azure
+      Storage__Provider: Cosmos
+      Cosmos__Endpoint: https://cosmos-emulator:8081
+      # The emulator's fixed, publicly documented key. It only works against a local emulator.
+      Cosmos__Key: C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      Cosmos__UseManagedIdentity: "false"
+      Cosmos__CreateIfNotExists: "true"     # creates database IPLStore, containers and seed data
+      Cosmos__SeedSampleData: "true"
+      Cosmos__AllowInsecureEmulatorCertificate: "true"
+      Network__TrustForwardedHeaders: "true" # only reachable through the web tier on the compose network
+    expose:
+      - "8080"                               # internal only: the browser goes through the web tier
+    depends_on:
+      cosmos-emulator:
+        condition: service_healthy
+    healthcheck:
+      # Readiness includes a Cosmos round trip. The runtime image has no curl; bash /dev/tcp is enough.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q Healthy <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+
+  web:
+    build:
+      context: frontend/ipl-store-ui
+    restart: unless-stopped
+    environment:
+      API_UPSTREAM: http://api:8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+
